@@ -1,0 +1,368 @@
+# =========================
+# Laberinto + Q-Learning (Kaggle-ready)
+# =========================
+# Requisitos: solo Python estándar (numpy opcional, pero no se usa).
+# Muestra en consola (con animación) y entrena con Q-learning.
+# Autor: Gustavo Moreno
+# -------------------------
+# Configuración rápida:
+MAZE_MODE = "preset"   # "preset" (prediseñado) o "random" (aleatorio)
+PRESET_INDEX = 0       # 0, 1 o 2 si MAZE_MODE="preset"
+ROWS, COLS = 15, 25    # tamaño si MAZE_MODE="random"
+WALL_DENSITY = 0.28    # densidad de paredes si random (0.20 - 0.35 recomendado)
+
+# Entrenamiento:
+EPISODES = 1200
+MAX_STEPS_PER_EPISODE = 500
+EPS_START = 1.0
+EPS_END = 0.05
+EPS_DECAY = 0.995
+ALPHA = 0.1            # tasa aprendizaje
+GAMMA = 0.95           # factor descuento
+
+# Recompensas:
+REWARD_STEP = 0.02     # pequeña recompensa por avanzar correctamente (fomenta explorar)
+REWARD_WALL = -0.6     # penalización por chocar contra pared/borde
+REWARD_GOAL = 10.0     # gran recompensa por llegar a la meta
+
+# Visualización:
+ANIMATE_TRAINING = False    # True para ver episodios de entrenamiento (más lento)
+ANIMATE_DEMO = True         # animación del recorrido final
+ANIMATION_DELAY = 0.05      # segundos entre frames de la animación
+
+import random
+import time
+from collections import deque
+from IPython.display import clear_output
+
+# =========================
+# Utilidades
+# =========================
+UP, DOWN, LEFT, RIGHT = 0, 1, 2, 3
+ACTIONS = [UP, DOWN, LEFT, RIGHT]
+ACTION_CHARS = {UP: '↑', DOWN: '↓', LEFT: '←', RIGHT: '→'}
+
+def clamp(a, lo, hi):
+    return max(lo, min(hi, a))
+
+# =========================
+# Entorno del Laberinto
+# =========================
+class MazeEnv:
+    """
+    Representación:
+      '#' = pared
+      '.' = camino
+      'S' = inicio
+      'G' = meta (goal)
+      El agente se dibuja como 'A'
+    """
+    def __init__(self, grid):
+        self.grid = [list(row) for row in grid]
+        self.rows = len(self.grid)
+        self.cols = len(self.grid[0])
+        self.start = self._find('S')
+        self.goal = self._find('G')
+        if not self.start or not self.goal:
+            raise ValueError("El laberinto debe incluir 'S' (start) y 'G' (goal).")
+        self.pos = self.start
+
+    def _find(self, ch):
+        for r in range(self.rows):
+            for c in range(self.cols):
+                if self.grid[r][c] == ch:
+                    return (r, c)
+        return None
+
+    def reset(self):
+        self.pos = self.start
+        return self.pos
+
+    def in_bounds(self, r, c):
+        return 0 <= r < self.rows and 0 <= c < self.cols
+
+    def is_wall(self, r, c):
+        return self.grid[r][c] == '#'
+
+    def step(self, action):
+        r, c = self.pos
+        nr, nc = r, c
+        if action == UP:    nr -= 1
+        if action == DOWN:  nr += 1
+        if action == LEFT:  nc -= 1
+        if action == RIGHT: nc += 1
+
+        reward = 0.0
+        done = False
+
+        if not self.in_bounds(nr, nc) or self.is_wall(nr, nc):
+            # Chocó con pared o fuera de límites
+            reward = REWARD_WALL
+            nr, nc = r, c  # se queda en el mismo lugar
+        else:
+            # Avance válido
+            if (nr, nc) == self.goal:
+                reward = REWARD_GOAL
+                done = True
+            else:
+                reward = REWARD_STEP
+
+        self.pos = (nr, nc)
+        return self.pos, reward, done, {}
+
+    def render(self, agent_pos=None, info_text=None):
+        agent_pos = agent_pos or self.pos
+        rA, cA = agent_pos
+        lines = []
+        for r in range(self.rows):
+            row_chars = []
+            for c in range(self.cols):
+                if (r, c) == agent_pos:
+                    row_chars.append('A')
+                else:
+                    row_chars.append(self.grid[r][c])
+            lines.append(''.join(row_chars))
+        if info_text:
+            lines.append(info_text)
+        print('\n'.join(lines))
+
+# =========================
+# Generación de laberintos
+# =========================
+def preset_mazes():
+    # 3 laberintos prediseñados (S y G incluidos)
+    m0 = [
+        "#########################",
+        "#S....#.............#...#",
+        "###.#.#.###########.#.#.#",
+        "#...#...#.........#...#.#",
+        "#.#####.#.#######.###.#.#",
+        "#.....#.#.....#...#...#.#",
+        "#####.#.#####.#.#####.#.#",
+        "#.....#.....#.#.....#.#.#",
+        "#.#########.#.#####.#.#.#",
+        "#.#.......#.#.....#.#...#",
+        "#.#.#####.#.#####.#.###.#",
+        "#.#.#...#.#.....#.#...#.#",
+        "#...#.#.#.#####.#.###.#.#",
+        "###.#.#.#.....#.#...#...#",
+        "#...#...#####.#.###.###G#",
+        "#########################",
+    ]
+    m1 = [
+        "#########################",
+        "#S..#...............#...#",
+        "##.#.#.###########.#.#..#",
+        "#..#.#.#.........#...#..#",
+        "#.##.#.#.#######.###.####",
+        "#....#.#.....#...#......#",
+        "####.#.#####.#.#####.####",
+        "#....#.....#.#.....#....#",
+        "#.#########.#.#####.##..#",
+        "#.#.......#.#.....#..#..#",
+        "#.#.#####.#.#####.##.##.#",
+        "#.#.#...#.#.....#..#..#.#",
+        "#..#.#.#.#.#####.##.##..#",
+        "##.#.#.#.#.....#..#..#..#",
+        "#..#...#####.#.###.###G.#",
+        "#########################",
+    ]
+    m2 = [
+        "#########################",
+        "#S......................#",
+        "#####.#################.#",
+        "#...#..............#...#",
+        "#.#.##############.#.#.#",
+        "#.#..............#.#.#.#",
+        "#.##############.#.#.#.#",
+        "#...............#.#.#.#G",
+        "#################.#.#.#",
+        "#.................#.#.#",
+        "#.#################.#.#",
+        "#...................#.#",
+        "#####################.#",
+        "#.....................#",
+        "#########################",
+        "#########################",
+    ]
+    # Normalizamos ancho para evitar errores
+    def normalize(rows):
+        width = max(len(r) for r in rows)
+        return [r.ljust(width, '#') for r in rows]
+    return [normalize(m0), normalize(m1), normalize(m2)]
+
+def random_maze(rows, cols, wall_density=0.25, max_tries=100):
+    """
+    Genera un grid con paredes aleatorias, coloca S (inicio) en esquina superior izquierda,
+    G (meta) en esquina inferior derecha, y garantiza conectividad entre S y G.
+    """
+    def build_try():
+        grid = [['#' if random.random() < wall_density else '.' for _ in range(cols)] for _ in range(rows)]
+        # Espacios seguros para inicio/meta
+        grid[0][0] = 'S'
+        grid[rows - 1][cols - 1] = 'G'
+        # despejar área alrededor de S y G
+        for rr in range(0, min(2, rows)):
+            for cc in range(0, min(2, cols)):
+                grid[rr][cc] = '.' if not (rr == 0 and cc == 0) else 'S'
+        for rr in range(rows - 2, rows):
+            for cc in range(cols - 2, cols):
+                grid[rr][cc] = '.' if not (rr == rows - 1 and cc == cols - 1) else 'G'
+        return grid
+
+    def has_path(grid):
+        # BFS desde S a G (evitando '#')
+        start = (0, 0)
+        goal = (rows - 1, cols - 1)
+        q = deque([start])
+        seen = {start}
+        dirs = [(-1,0),(1,0),(0,-1),(0,1)]
+        while q:
+            r, c = q.popleft()
+            if (r, c) == goal:
+                return True
+            for dr, dc in dirs:
+                nr, nc = r + dr, c + dc
+                if 0 <= nr < rows and 0 <= nc < cols:
+                    if (nr, nc) not in seen and grid[nr][nc] != '#':
+                        seen.add((nr, nc))
+                        q.append((nr, nc))
+        return False
+
+    for _ in range(max_tries):
+        grid = build_try()
+        if has_path(grid):
+            # Convertir a lista de strings
+            return [''.join(row) for row in grid]
+    # fallback: si no se encuentra conectividad, reducir paredes y reintentar recursivamente
+    if wall_density > 0.12:
+        return random_maze(rows, cols, wall_density*0.8, max_tries)
+    # última opción: corredor simple
+    grid = [['.' for _ in range(cols)] for _ in range(rows)]
+    grid[0][0] = 'S'
+    grid[rows-1][cols-1] = 'G'
+    return [''.join(r) for r in grid]
+
+# =========================
+# Agente Q-Learning
+# =========================
+class QLearningAgent:
+    def __init__(self, env_rows, env_cols, actions, alpha=0.1, gamma=0.95,
+                 eps_start=1.0, eps_end=0.05, eps_decay=0.995):
+        self.rows = env_rows
+        self.cols = env_cols
+        self.actions = actions
+        # Q-table como dict: Q[(r,c)][a] = valor
+        self.Q = {}
+        self.alpha = alpha
+        self.gamma = gamma
+        self.epsilon = eps_start
+        self.eps_end = eps_end
+        self.eps_decay = eps_decay
+
+    def _ensure_state(self, s):
+        if s not in self.Q:
+            self.Q[s] = {a: 0.0 for a in self.actions}
+
+    def policy(self, s):
+        """Acción greedy (máximo Q) para demo."""
+        self._ensure_state(s)
+        qs = self.Q[s]
+        return max(qs, key=qs.get)
+
+    def act(self, s):
+        """ε-greedy para entrenamiento."""
+        self._ensure_state(s)
+        if random.random() < self.epsilon:
+            return random.choice(self.actions)
+        return self.policy(s)
+
+    def update(self, s, a, r, s2):
+        self._ensure_state(s)
+        self._ensure_state(s2)
+        max_next = max(self.Q[s2].values())
+        old = self.Q[s][a]
+        self.Q[s][a] = old + self.alpha * (r + self.gamma * max_next - old)
+
+    def decay_epsilon(self):
+        self.epsilon = max(self.eps_end, self.epsilon * self.eps_decay)
+
+# =========================
+# Construcción del entorno
+# =========================
+if MAZE_MODE == "preset":
+    mazes = preset_mazes()
+    PRESET_INDEX = int(clamp(PRESET_INDEX, 0, len(mazes)-1))
+    grid = mazes[PRESET_INDEX]
+else:
+    grid = random_maze(ROWS, COLS, WALL_DENSITY)
+
+env = MazeEnv(grid)
+agent = QLearningAgent(env.rows, env.cols, ACTIONS,
+                       alpha=ALPHA, gamma=GAMMA,
+                       eps_start=EPS_START, eps_end=EPS_END, eps_decay=EPS_DECAY)
+
+# =========================
+# Entrenamiento
+# =========================
+returns = []
+successes = 0
+recent_window = deque(maxlen=100)
+
+for ep in range(1, EPISODES + 1):
+    s = env.reset()
+    total_r = 0.0
+    done = False
+
+    for step in range(MAX_STEPS_PER_EPISODE):
+        a = agent.act(s)
+        s2, r, done, _ = env.step(a)
+        agent.update(s, a, r, s2)
+        s = s2
+        total_r += r
+
+        if ANIMATE_TRAINING and ep % 200 == 0:
+            clear_output(wait=True)
+            env.render(info_text=f"[EP {ep}/{EPISODES}] step={step} reward={total_r:.2f} eps={agent.epsilon:.3f}")
+            time.sleep(ANIMATION_DELAY)
+
+        if done:
+            break
+
+    returns.append(total_r)
+    success = 1 if done and s == env.goal else 0
+    successes += success
+    recent_window.append(success)
+    agent.decay_epsilon()
+
+    if ep % 100 == 0:
+        avg_last_100 = sum(recent_window)/len(recent_window) if recent_window else 0.0
+        print(f"EP {ep:4d}/{EPISODES} | retorno={total_r:7.3f} | éxito(últimos 100)={avg_last_100*100:5.1f}% | eps={agent.epsilon:.3f}")
+
+# =========================
+# Demostración con política aprendida (greedy)
+# =========================
+print("\n=== DEMO con política aprendida (greedy) ===")
+s = env.reset()
+done = False
+path = [s]
+total_demo_reward = 0.0
+
+for step in range(MAX_STEPS_PER_EPISODE):
+    a = agent.policy(s)
+    s2, r, done, _ = env.step(a)
+    total_demo_reward += r
+    s = s2
+    path.append(s)
+
+    if ANIMATE_DEMO:
+        clear_output(wait=True)
+        info = f"Paso={step} | Acción={ACTION_CHARS[a]} | Recompensa acumulada={total_demo_reward:.2f}"
+        env.render(info_text=info)
+        time.sleep(ANIMATION_DELAY)
+
+    if done:
+        break
+
+print(f"\nMeta alcanzada: {done} | Pasos usados: {len(path)-1} | Recompensa total demo: {total_demo_reward:.2f}")
+print("¡Listo! Puedes ajustar EPISODES, recompensas o WALL_DENSITY para experimentar.")
